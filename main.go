@@ -1584,7 +1584,10 @@ func pipeSSEFor(w http.ResponseWriter, r io.Reader, reqID, model string, ttfbMs 
 				if i < 0 {
 					break
 				}
-				emit(restoreAliasNames(stripCompletedToolsLine(pending[:i+1]), renames))
+				// 透传也要过 null 清洗：上游每帧把可选字段填成 null（见
+				// stripNullDeltaFields），客户端会误判成工具调用帧。
+				line := restoreAliasNames(stripCompletedToolsLine(pending[:i+1]), renames)
+				emit(trimDataLineNulls(line))
 				pending = pending[i+1:]
 				if downErr != nil {
 					break

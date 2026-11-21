@@ -232,5 +232,10 @@ func sseToChatCompletion(raw []byte, model string) (map[string]any, error) {
 	if fixed := sanitizeResponseBodyTools(out); fixed > 0 {
 		log.Printf("[shape] 非流式响应兜底 %d 个空白 function.name", fixed)
 	}
+	// 上游把可选字段填成 null 而不是省略，客户端会误判成工具调用对象
+	// （见 stripNullMessageFields）。非流式也要清。
+	if stripped := stripNullMessageFields(out); stripped > 0 {
+		log.Printf("[shape] 非流式响应清理 %d 个 null 字段", stripped)
+	}
 	return out, nil
 }

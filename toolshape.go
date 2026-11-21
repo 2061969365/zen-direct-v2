@@ -1598,6 +1598,41 @@ func sanitizeResponseToolName(function map[string]any, fallback string) bool {
 // sanitizeResponseBodyTools 扫描整个响应体，把所有 function.name 兜底。
 // 覆盖 chat 非流式（choices[].message.tool_calls）与 responses
 // （output[].name / function_call）两种形态。返回兜底次数。
+// stripNullMessageFields 删掉非流式响应里 chat message 的 null 可选字段。
+//
+// 与流式的 stripNullDeltaFields 同理：上游把 `tool_calls` 之类填成 null 而不是
+// 省略，客户端按规范解析时会把它当成工具调用对象，进而在 function.name 处崩。
+// 非流式一次性返回，命中面比流式小，但同样必须清。
+//
+// 只删 chat 的 choices[].message 上的 null 可选字段；responses 的 output 不动。
+func stripNullMessageFields(payload map[string]any) int {
+	if payload == nil || !stripNullMode() {
+		return 0
+	}
+	stripped := 0
+	for _, rawChoice := range asArr(payload["choices"]) {
+		choice, ok := rawChoice.(map[string]any)
+		if !ok {
+			continue
+		}
+		if value, exists := choice["logprobs"]; exists && value == nil {
+			delete(choice, "logprobs")
+			stripped++
+		}
+		message, ok := choice["message"].(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, field := range []string{"tool_calls", "content", "reasoning_content"} {
+			if value, exists := message[field]; exists && value == nil {
+				delete(message, field)
+				stripped++
+			}
+		}
+	}
+	return stripped
+}
+
 func sanitizeResponseBodyTools(payload map[string]any) int {
 	if payload == nil {
 		return 0

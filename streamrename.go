@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 )
 
@@ -265,7 +266,94 @@ func sanitizeStreamFrame(frame []byte) []byte {
 
 func (renamer *streamToolRenamer) rewriteFrame(raw string) []byte {
 	out := renamer.rewriteFrameInner(raw)
-	return sanitizeStreamFrame(out)
+	out = sanitizeStreamFrame(out)
+	return stripNullDeltaFields(out)
+}
+
+// stripNullDeltaFields 删掉 chat 流帧里值为 null 的 delta 字段。
+//
+// 为什么必须删：上游（opencode.ai 免费层）每一帧都把可选字段填成 null 而不是
+// 省略，实测样例：
+//
+//	{"choices":[{"index":0,"finish_reason":null,"logprobs":null,
+//	  "delta":{"role":null,"content":null,"reasoning_content":null,"tool_calls":null}}]}
+//
+// 标准 OpenAI 流式规范里，delta 只在有内容时出现对应键。客户端按规范写解析器：
+//
+//	if "tool_calls" in delta:          # 键存在就当工具调用帧
+//	    for tc in delta["tool_calls"]: # 遍历 null → 抛错
+//	        name = tc["function"]["name"]
+//
+// 于是纯文本帧也会被当成工具调用帧，在 function.name 这一层炸掉，报
+// `Expected 'function.name' to be a string.`。ZCode 每轮 bash 执行完的后续
+// 文本回复都会踩到（2026-11-21 抓包：9 条响应里 null 帧 4~46 个/条）。
+//
+// 这也是「很多 agent 都会出问题」的原因——只要客户端严格按规范解析就会中招。
+//
+// 保留 finish_reason:null：那是规范里明确的占位语义，删了客户端可能误判流
+// 未结束。usage 等其它字段一律不动。
+//
+// ZEN_STRIP_NULL=0 可关（对照实验用）。
+func stripNullDeltaFields(frame []byte) []byte {
+	if len(frame) == 0 || !stripNullMode() {
+		return frame
+	}
+	trimmed := bytes.TrimSpace(frame)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return frame
+	}
+	// 快筛：没有 null 字样就不必解析。
+	if !bytes.Contains(trimmed, []byte("null")) {
+		return frame
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(trimmed, &payload); err != nil {
+		return frame
+	}
+	choices, ok := payload["choices"].([]any)
+	if !ok {
+		return frame
+	}
+	changed := false
+	for _, rawChoice := range choices {
+		choice, ok := rawChoice.(map[string]any)
+		if !ok {
+			continue
+		}
+		// logprobs:null —— 顶层可选字段，规范里省略更常见。
+		if value, exists := choice["logprobs"]; exists && value == nil {
+			delete(choice, "logprobs")
+			changed = true
+		}
+		delta, ok := choice["delta"].(map[string]any)
+		if !ok {
+			continue
+		}
+		// tool_calls 是罪魁：客户端看到这个键就进工具调用分支。
+		for _, field := range []string{"tool_calls", "content", "reasoning_content", "role"} {
+			if value, exists := delta[field]; exists && value == nil {
+				delete(delta, field)
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return frame
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return frame
+	}
+	return encoded
+}
+
+// stripNullMode 报告是否启用 null 字段清理，默认开启。
+func stripNullMode() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ZEN_STRIP_NULL"))) {
+	case "0", "off", "false", "no":
+		return false
+	}
+	return true
 }
 
 func (renamer *streamToolRenamer) rewriteFrameInner(raw string) []byte {
@@ -800,4 +888,35 @@ func firstAny(values ...any) any {
 		return value
 	}
 	return nil
+}
+
+// trimDataLineNulls 对一行 `data: {...}\n` 做 null 字段清洗，保留原有的
+// `data: ` 前缀与换行。非 data 行、非 JSON 负载、[DONE] 一律原样返回。
+//
+// 透传路径（pipeSSEFor）逐行 emit，不经过 streamToolRenamer.rewriteFrame，
+// 所以要在这里单独接一次 stripNullDeltaFields。
+func trimDataLineNulls(line []byte) []byte {
+	trimmed := bytes.TrimSpace(line)
+	if !bytes.HasPrefix(trimmed, []byte("data:")) || bytes.Contains(trimmed, []byte("[DONE]")) {
+		return line
+	}
+	payload := bytes.TrimSpace(bytes.TrimPrefix(trimmed, []byte("data:")))
+	if len(payload) == 0 || payload[0] != '{' {
+		return line
+	}
+	cleaned := stripNullDeltaFields(payload)
+	if bytes.Equal(cleaned, payload) {
+		return line
+	}
+	// 用原行的换行形态重建，避免破坏 SSE 帧分隔。
+	suffix := []byte("\n\n")
+	if bytes.HasSuffix(line, []byte("\n\n")) {
+		suffix = []byte("\n\n")
+	} else if bytes.HasSuffix(line, []byte("\n")) {
+		suffix = []byte("\n")
+	} else {
+		suffix = nil
+	}
+	out := append([]byte("data: "), cleaned...)
+	return append(out, suffix...)
 }

@@ -1370,7 +1370,10 @@ func forwardResponses(w http.ResponseWriter, req *http.Request, entry Format) {
 		// 始终看到客户端声明的名字，Chat 分片名也在这里被完整重组。
 		var streamReader io.Reader = ir
 		if !reqRenames.Empty() || channelModeOn() {
-			streamReader = NewRenameStreamReader(ir, target, reqRenames)
+			// 带上本次请求的工具 schema：上游并行调用漏发 name 时按参数形状补齐
+			// （见 toolname_backfill.go）。
+			streamReader = NewRenameStreamReaderWithSchemas(ir, target, reqRenames,
+				newToolSchemaIndex(asArr(in["tools"]), entry))
 		}
 		// 同格式 responses 直传；跨格式走转换（DONE 语义由各转换函数保证）。
 		if entry == FmtResponses && target == FmtResponses {

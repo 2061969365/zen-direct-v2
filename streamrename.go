@@ -16,12 +16,20 @@ import (
 // rewriter (a name may span several chunks); other protocols use the stateless
 // exact rewrite. An empty rename set returns the reader unchanged.
 func NewRenameStreamReader(reader io.Reader, protocol Format, renames *ToolRenames) io.Reader {
+	return NewRenameStreamReaderWithSchemas(reader, protocol, renames, nil)
+}
+
+// NewRenameStreamReaderWithSchemas 同上，并带上本次请求的工具 schema 索引，
+// 用于补齐上游并行调用漏发的工具名（见 toolname_backfill.go）。
+func NewRenameStreamReaderWithSchemas(reader io.Reader, protocol Format, renames *ToolRenames, schemas *toolSchemaIndex) io.Reader {
 	if renames.Empty() && !channelModeOn() {
 		return reader
 	}
+	renamer := newStreamToolRenamer(protocol, renames)
+	renamer.schemas = schemas
 	return &renameStreamReader{
 		buffer:  bufio.NewReaderSize(reader, 64<<10),
-		renamer: newStreamToolRenamer(protocol, renames),
+		renamer: renamer,
 	}
 }
 
@@ -127,6 +135,10 @@ type streamToolRenamer struct {
 	// 都指向 canonical key，解决"首帧只有 id、后续帧只有 index"的分叉。
 	keyAlias map[string]string
 	// channelArgs/channelNames 累积每个 tool call 的完整 arguments/name（跨 chunk）。
+	// schemas/seenNames 供并行工具调用的缺名补齐用（见 toolname_backfill.go）。
+	// 按请求生命周期存在 renamer 上，不跨请求。
+	schemas      *toolSchemaIndex
+	seenNames    map[int]string
 	channelArgs  map[string]*strings.Builder
 	channelNames map[string]string
 }
@@ -164,6 +176,7 @@ func newStreamToolRenamer(protocol Format, renames *ToolRenames) *streamToolRena
 		keyAlias:     map[string]string{},
 		channelOn:    channelModeOn(),
 		dsmlOn:       protocol == FmtChat && renames != nil && !renames.Empty(),
+		seenNames:    map[int]string{},
 		channelArgs:  map[string]*strings.Builder{},
 		channelNames: map[string]string{},
 	}
@@ -267,7 +280,11 @@ func sanitizeStreamFrame(frame []byte) []byte {
 func (renamer *streamToolRenamer) rewriteFrame(raw string) []byte {
 	out := renamer.rewriteFrameInner(raw)
 	out = sanitizeStreamFrame(out)
-	return stripNullDeltaFields(out)
+	out = stripNullDeltaFields(out)
+	// 上游并行调用只发 arguments 帧、不发带 name 的起始帧（2026-11-22 实证），
+	// 客户端严格校验会整轮崩。这里按 arguments 形状补出工具名。
+	out, _, _ = backfillMissingToolNames(out, renamer.schemas, renamer.seenNames)
+	return out
 }
 
 // stripNullDeltaFields 删掉 chat 流帧里值为 null 的 delta 字段。

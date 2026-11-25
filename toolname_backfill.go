@@ -308,3 +308,8 @@ func restoreDataPrefix(original, encoded []byte) []byte {
 func containsBytes(haystack []byte, needle string) bool {
 	return strings.Contains(string(haystack), needle)
 }
+
+// hasTools 报告索引里是否有任何工具（空索引时无需进管线）。
+func (index *toolSchemaIndex) hasTools() bool {
+	return index != nil && len(index.byName) > 0
+}

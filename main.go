@@ -1369,11 +1369,10 @@ func forwardResponses(w http.ResponseWriter, req *http.Request, entry Format) {
 		// 先还原 wire 工具名，再交给同格式透传或跨格式转换；转换函数因此
 		// 始终看到客户端声明的名字，Chat 分片名也在这里被完整重组。
 		var streamReader io.Reader = ir
-		if !reqRenames.Empty() || channelModeOn() {
-			// 带上本次请求的工具 schema：上游并行调用漏发 name 时按参数形状补齐
-			// （见 toolname_backfill.go）。
-			streamReader = NewRenameStreamReaderWithSchemas(ir, target, reqRenames,
-				newToolSchemaIndex(asArr(in["tools"]), entry))
+		// 客户端声明了工具就进管线：即便不改名（透传分支），出口不变量也要
+		// 补齐上游并行调用漏发的 name/id（见 toolinvariant.go）。
+		if schemas := newToolSchemaIndex(asArr(in["tools"]), entry); schemas.hasTools() {
+			streamReader = NewRenameStreamReaderWithSchemas(ir, target, reqRenames, schemas)
 		}
 		// 同格式 responses 直传；跨格式走转换（DONE 语义由各转换函数保证）。
 		if entry == FmtResponses && target == FmtResponses {

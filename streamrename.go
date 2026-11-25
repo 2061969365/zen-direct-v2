@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"strings"
 )
@@ -22,7 +23,10 @@ func NewRenameStreamReader(reader io.Reader, protocol Format, renames *ToolRenam
 // NewRenameStreamReaderWithSchemas 同上，并带上本次请求的工具 schema 索引，
 // 用于补齐上游并行调用漏发的工具名（见 toolname_backfill.go）。
 func NewRenameStreamReaderWithSchemas(reader io.Reader, protocol Format, renames *ToolRenames, schemas *toolSchemaIndex) io.Reader {
-	if renames.Empty() && !channelModeOn() {
+	// schemas 非空时即便 renames 为空也要进管线：透传分支（客户端工具名全在
+	// 官方集合内，如 DSH 的 subagent）不会改名，但上游并行调用仍会漏发
+	// name/id，出口不变量必须在那一层生效（2026-11-25 DSH 会话损坏现场）。
+	if renames.Empty() && !channelModeOn() && schemas == nil {
 		return reader
 	}
 	renamer := newStreamToolRenamer(protocol, renames)
@@ -137,10 +141,14 @@ type streamToolRenamer struct {
 	// channelArgs/channelNames 累积每个 tool call 的完整 arguments/name（跨 chunk）。
 	// schemas/seenNames 供并行工具调用的缺名补齐用（见 toolname_backfill.go）。
 	// 按请求生命周期存在 renamer 上，不跨请求。
-	schemas      *toolSchemaIndex
-	seenNames    map[int]string
-	channelArgs  map[string]*strings.Builder
-	channelNames map[string]string
+	schemas   *toolSchemaIndex
+	seenNames map[int]string
+	// ids 保证同一 index 跨帧同一个 id、不同 index 互不相同（见 toolinvariant.go）。
+	ids *toolCallIDStore
+	// invariantFailed 记录本轮是否出现过名字无法还原的调用（error 策略用）。
+	invariantFailed bool
+	channelArgs     map[string]*strings.Builder
+	channelNames    map[string]string
 }
 
 // callKey 计算 canonical key：choiceIndex 前缀 + index/id。已见过的别名
@@ -177,6 +185,7 @@ func newStreamToolRenamer(protocol Format, renames *ToolRenames) *streamToolRena
 		channelOn:    channelModeOn(),
 		dsmlOn:       protocol == FmtChat && renames != nil && !renames.Empty(),
 		seenNames:    map[int]string{},
+		ids:          newToolCallIDStore(),
 		channelArgs:  map[string]*strings.Builder{},
 		channelNames: map[string]string{},
 	}
@@ -279,12 +288,30 @@ func sanitizeStreamFrame(frame []byte) []byte {
 
 func (renamer *streamToolRenamer) rewriteFrame(raw string) []byte {
 	out := renamer.rewriteFrameInner(raw)
-	out = sanitizeStreamFrame(out)
 	out = stripNullDeltaFields(out)
-	// 上游并行调用只发 arguments 帧、不发带 name 的起始帧（2026-11-22 实证），
-	// 客户端严格校验会整轮崩。这里按 arguments 形状补出工具名。
-	out, _, _ = backfillMissingToolNames(out, renamer.schemas, renamer.seenNames)
+	// 入口不变量：补齐 name 与 id。
+	//
+	// **必须在 sanitizeStreamFrame 之前**：后者会把空 name 写成占位名
+	// `unknown_tool`，一旦写了，按 arguments 反推真实名的机会就永久丢失
+	// （2026-11-25 现场：4 个并行 subagent 被写成 unknown_tool）。
+	out, fix, errText := enforceToolCallInvariants(out, renamer.schemas,
+		renamer.seenNames, renamer.ids, unresolvedToolMode())
+	_ = fix
+	if errText != "" {
+		renamer.invariantFailed = true
+	}
+	// 兜底：仍可能存在本函数不处理的形态（如 responses 协议），交给旧路径。
+	out = sanitizeStreamFrame(out)
 	return out
+}
+
+// unresolvedErrorFrame 返回本轮该追加的错误帧（方案 B），无错误时返回 nil。
+// 由流结束处调用一次。
+func (renamer *streamToolRenamer) unresolvedErrorFrame(model string) []byte {
+	if !renamer.invariantFailed {
+		return nil
+	}
+	return errorFrameForUnresolvedTool(model)
 }
 
 // stripNullDeltaFields 删掉 chat 流帧里值为 null 的 delta 字段。
@@ -728,6 +755,12 @@ func (renamer *streamToolRenamer) pendingCall(state *streamToolRenameState) any 
 func (renamer *streamToolRenamer) finish() []byte {
 	if renamer.protocol != FmtChat {
 		return nil
+	}
+	// 方案 B：本轮出现过「名字无法还原」的调用时，用错误帧结束整轮，
+	// 让客户端明确失败并重试，而不是带着残缺调用继续。
+	if renamer.invariantFailed && unresolvedToolMode() == policyError {
+		log.Printf("[shape] 存在无法还原名字的 tool_call，按 error 策略结束本轮")
+		return errorFrameForUnresolvedTool("")
 	}
 	// 通道模式截断补发：上游在 finish_reason 之前断流（free 层常见）时，
 	// 已被吞掉的 tool_call 分片在此补发完整调用，否则客户端本轮收不到任何调用。

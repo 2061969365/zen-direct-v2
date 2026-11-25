@@ -979,7 +979,6 @@ func forwardResponses(w http.ResponseWriter, req *http.Request, entry Format) {
 		writeErr(w, 413, "invalid_request_error", "request body too large")
 		return
 	}
-	_ = os.WriteFile("F:/worker/zen-direct-v2/last_incoming_req.json", raw, 0644)
 	var in map[string]any
 	if err := json.Unmarshal(raw, &in); err != nil {
 		writeErr(w, 400, "invalid_request_error", "invalid json: "+err.Error())
@@ -1002,10 +1001,7 @@ func forwardResponses(w http.ResponseWriter, req *http.Request, entry Format) {
 	if !ok {
 		target = FmtResponses // 未知模型默认 responses 透传（现行行为）
 	}
-	if os.Getenv("ZEN_DUMP_INCOMING") != "" {
-		seq := time.Now().Format("150405.000000000")
-		_ = os.WriteFile("F:/worker/zen-direct-v2/incoming/"+seq+".json", raw, 0644)
-	}
+	dumpIncomingRequest(reqID, raw)
 	if target == FmtGemini || target == FmtMessages {
 		writeErr(w, 400, "invalid_request_error", "model requires unsupported upstream format: "+string(target))
 		return
@@ -1245,8 +1241,7 @@ func forwardResponses(w http.ResponseWriter, req *http.Request, entry Format) {
 			}
 			log.Printf("[REQ %s] free-usage 429 ses=%s turns=%d, poisoned+rotate, cooldown %s (total=%d)",
 				reqID, oldSes, turns, cd, freeLimitCount.Load())
-			_ = os.WriteFile("F:/worker/zen-direct-v2/last_429_upBody.json", upBody, 0644)
-			_ = os.WriteFile("F:/worker/zen-direct-v2/last_429_resp.json", bpeek, 0644)
+			dump429Scene(reqID, upBody, bpeek)
 			writeBodyWithType(w, resp, 429, bpeek)
 			return
 		}
@@ -1342,9 +1337,13 @@ func forwardResponses(w http.ResponseWriter, req *http.Request, entry Format) {
 	}
 	ir := newIdleTimeoutBody(resp.Body, streamIdle)
 	defer ir.Close()
+	// 上游原始帧旁路转储（ZEN_DUMP_UPSTREAM）。关闭时不包装、零开销。
+	// 这是定责关键：能直接看出上游是没发 name 还是发了空 name。
+	upstreamStream, finishDump := wrapDumpUpstream(reqID, ir)
+	defer finishDump()
 	if resp.StatusCode != 200 {
 		if titleReq {
-			_, _ = io.Copy(io.Discard, io.LimitReader(ir, 64<<10))
+			_, _ = io.Copy(io.Discard, io.LimitReader(upstreamStream, 64<<10))
 			log.Printf("[REQ %s] title upstream %d, synthesized fallback", reqID, resp.StatusCode)
 			writeSynthesizedTitle(w, model, stream, in)
 			return
@@ -1352,7 +1351,7 @@ func forwardResponses(w http.ResponseWriter, req *http.Request, entry Format) {
 		cbRecord(resp.StatusCode) // 只计 5xx；4xx（门禁/毒串）是请求问题，不熔断。
 		statsAddUpstream(resp.StatusCode)
 		evictIfNewFP()
-		b, _ := io.ReadAll(io.LimitReader(ir, 256<<10))
+		b, _ := io.ReadAll(io.LimitReader(upstreamStream, 256<<10))
 		log.Printf("[REQ %s] upstream %d: %.300s tools=%v", reqID, resp.StatusCode, string(b), toolNamesForLog(in))
 		if ct := resp.Header.Get("Content-Type"); ct != "" {
 			w.Header().Set("Content-Type", ct)
@@ -1368,11 +1367,11 @@ func forwardResponses(w http.ResponseWriter, req *http.Request, entry Format) {
 	if stream {
 		// 先还原 wire 工具名，再交给同格式透传或跨格式转换；转换函数因此
 		// 始终看到客户端声明的名字，Chat 分片名也在这里被完整重组。
-		var streamReader io.Reader = ir
+		var streamReader io.Reader = upstreamStream
 		// 客户端声明了工具就进管线：即便不改名（透传分支），出口不变量也要
 		// 补齐上游并行调用漏发的 name/id（见 toolinvariant.go）。
 		if schemas := newToolSchemaIndex(asArr(in["tools"]), entry); schemas.hasTools() {
-			streamReader = NewRenameStreamReaderWithSchemas(ir, target, reqRenames, schemas)
+			streamReader = NewRenameStreamReaderWithSchemas(upstreamStream, target, reqRenames, schemas)
 		}
 		// 同格式 responses 直传；跨格式走转换（DONE 语义由各转换函数保证）。
 		if entry == FmtResponses && target == FmtResponses {
@@ -1391,7 +1390,7 @@ func forwardResponses(w http.ResponseWriter, req *http.Request, entry Format) {
 		return
 	}
 	// 上游恒为 SSE（buildBody 强制 stream:true）；客户端非流时聚合回 JSON。
-	raw, errRd := io.ReadAll(io.LimitReader(ir, 64<<20))
+	raw, errRd := io.ReadAll(io.LimitReader(upstreamStream, 64<<20))
 	if errRd != nil {
 		writeErr(w, 502, "upstream_error", "read upstream response: "+errRd.Error())
 		return

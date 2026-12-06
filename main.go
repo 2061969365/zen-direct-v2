@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1744,8 +1745,8 @@ func main() {
 			runID = strings.TrimSpace(os.Getenv("GITHUB_RUN_ID"))
 		}
 		repo := strings.TrimSpace(os.Getenv("GITHUB_REPOSITORY"))
-		fmt.Fprintf(w, `{"status":"ok","mode":"direct","version":%q,"table_models":%d,"run_id":%q,"repo":%q,"started_at":%q,"uptime_sec":%d,"egress_ip":%q,"sidecar":%s,"stats":{"reqs":%d,"transport_retry":%d,"flaky_retry":%d,"up5xx":%d,"up4xx":%d,"up429":%d,"circuit_open":%d,"ttfb_p50_ms":%d,"ttfb_p95_ms":%d,"last_ttfb_ms":%d,"ttfb_samples":%d},"tool_shape":%s}`,
-			appVersion, tableModelCount(), runID, repo, processStart.UTC().Format(time.RFC3339), int(time.Since(processStart).Seconds()), egressIP(),
+		fmt.Fprintf(w, `{"status":"ok","mode":"direct","version":%q,"table_models":%d,"table_refresh":%s,"run_id":%q,"repo":%q,"started_at":%q,"uptime_sec":%d,"egress_ip":%q,"sidecar":%s,"stats":{"reqs":%d,"transport_retry":%d,"flaky_retry":%d,"up5xx":%d,"up4xx":%d,"up429":%d,"circuit_open":%d,"ttfb_p50_ms":%d,"ttfb_p95_ms":%d,"last_ttfb_ms":%d,"ttfb_samples":%d},"tool_shape":%s}`,
+			appVersion, tableModelCount(), tableRefreshHealthJSON(), runID, repo, processStart.UTC().Format(time.RFC3339), int(time.Since(processStart).Seconds()), egressIP(),
 			sidecar.statusJSON(), s.Reqs, s.TransportRetry, s.FlakyRetry, s.Up5xx, s.Up4xx, s.Up429, s.CircuitOpens, s.TTFBP50, s.TTFBP95, s.LastTTFBMs, s.Samples,
 			ShapeHealthJSON())
 	})
@@ -1776,6 +1777,12 @@ func main() {
 	mux.HandleFunc("/v1/chat/completions", post(FmtChat))
 	mux.HandleFunc("/v1/messages", post(FmtMessages))
 
+	// GATEWAY_TOKEN：Worker 前置层注入的共享令牌。未设置时不校验（兼容旧部署）。
+	var handler http.Handler = mux
+	if tok := strings.TrimSpace(os.Getenv("GATEWAY_TOKEN")); tok != "" {
+		handler = gatewayAuth(mux, tok)
+	}
+
 	addr := ":" + env("PORT", "8080")
 	log.Printf("zen-direct %s listening %s upstream %s debug=%v concurrency=%d", appVersion, addr, upstream.String(), debugOn(), fwdConcurrency())
 	log.Printf("session policy: fresh-per-turn=%v (DIRECT_FRESH_PER_TURN; false = one session per conversation)", freshPerTurn())
@@ -1785,9 +1792,26 @@ func main() {
 	// 空闲超时 + 读头超时防慢连接占 handler。
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           handler,
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
 	log.Fatal(srv.ListenAndServe())
+}
+
+// gatewayAuth 校验 Worker 前置层注入的共享令牌；/health 放行。
+func gatewayAuth(next http.Handler, token string) http.Handler {
+	want := []byte(token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		got := []byte(r.Header.Get("x-gateway-token"))
+		if subtle.ConstantTimeCompare(got, want) != 1 {
+			writeErr(w, 401, "authentication_error", "invalid gateway token")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }

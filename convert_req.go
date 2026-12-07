@@ -1099,7 +1099,21 @@ func responsesToMessagesReq(in map[string]any) map[string]any {
 					}},
 				})
 			case "reasoning":
-				// 丢弃（同 messages 原生 thinking 处理）。
+				// 保留思考块：Messages 协议用 thinking / redacted_thinking 承载。
+				// 早期这里直接丢弃，导致跨协议回放时签名与加密内容丢失。
+				block, ok := decodeResponsesReasoning(item)
+				if !ok {
+					break
+				}
+				rendered, ok := encodeAnthropicReasoning(block)
+				if !ok {
+					break
+				}
+				if pendingRole != "" && pendingRole != "assistant" {
+					flushPending()
+				}
+				pendingRole = "assistant"
+				pendingBlocks = append(pendingBlocks, rendered)
 			default:
 				role := asStr(item["role"])
 				if role == "" {

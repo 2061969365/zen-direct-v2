@@ -6,7 +6,11 @@ import (
 	"strings"
 )
 
-// bridgeBlock 是跨协议转换用的中间块。这里只保留图片/文本路径需要的字段。
+// bridgeBlock 是跨协议转换用的中间块。
+//
+// Kind 取值：text / image / file / tool_call / tool_result / reasoning。
+// reasoning 块的 Encrypted 与 Signature 承载跨轮回放所需的凭证，
+// 编解码见 reasoning.go。
 type bridgeBlock struct {
 	Kind      string
 	Text      string
@@ -20,6 +24,11 @@ type bridgeBlock struct {
 	Arguments any
 	CallID    string
 	Result    any
+	// Signature 是思考签名（Chat 的 reasoning_signature / Anthropic 的 signature）。
+	Signature string
+	// Encrypted 是加密的思考内容（Anthropic redacted_thinking 的 data /
+	// Responses 的 encrypted_content）。它无法被解读，但回放时必须原样带回。
+	Encrypted string
 }
 
 // jsStringAt 取 path 上的字符串，缺失或类型不符返回 ""。
@@ -93,6 +102,14 @@ func decodeOpenAIBlocksChecked(value any) ([]bridgeBlock, error) {
 					MediaType: jsFirstString(jsStringAt(part, "media_type"), jsStringAt(file, "media_type")),
 					Data:      jsFirstString(jsStringAt(part, "file_data"), jsStringAt(file, "file_data")),
 				})
+			case "reasoning", "thinking", "redacted_thinking":
+				// 思考块：签名与加密内容要原样保留供回放，见 reasoning.go。
+				if block, ok := decodeReasoningPart(part); ok {
+					blocks = append(blocks, block)
+				}
+			case "tool-call", "tool_call", "function_call":
+				// 工具调用嵌在 content 数组里的形态（DSH 等 agent 常用）。
+				blocks = append(blocks, decodeToolCallPart(part))
 			default:
 				return nil, fmt.Errorf("unsupported OpenAI content block type %q", jsStringAt(part, "type"))
 			}

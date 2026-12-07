@@ -28,6 +28,7 @@ package main
 // 文本拼成字符串、reasoning 丢弃、tool-call 提到顶层 tool_calls。
 
 import (
+	"encoding/json"
 	"strings"
 )
 
@@ -111,6 +112,11 @@ func normalizeChatMessages(payload map[string]any) bool {
 			}
 		}
 
+		// 记录改动前形态，用于精确判定是否真的发生变化
+		// （带图消息会被原样保留，不能仅凭「走过这个分支」就报改动）。
+		beforeContent, _ := json.Marshal(msg["content"])
+		beforeCalls, _ := json.Marshal(msg["tool_calls"])
+
 		// 组装规范 content。
 		switch {
 		case len(images) > 0:
@@ -155,7 +161,14 @@ func normalizeChatMessages(payload map[string]any) bool {
 				msg["tool_calls"] = existing
 			}
 		}
-		changed = true
+
+		// 只有 content 或 tool_calls 真的变了才算改动。
+		afterContent, _ := json.Marshal(msg["content"])
+		afterCalls, _ := json.Marshal(msg["tool_calls"])
+		if string(beforeContent) != string(afterContent) ||
+			string(beforeCalls) != string(afterCalls) {
+			changed = true
+		}
 	}
 	return changed
 }

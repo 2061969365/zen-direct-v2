@@ -333,6 +333,23 @@ func chatToResponsesReq(in map[string]any) map[string]any {
 					if u := getStr(asMap(iu), "url"); u != "" {
 						parts = append(parts, map[string]any{"type": "input_image", "image_url": u})
 					}
+				case "tool-call", "tool_call", "function_call":
+					// 工具调用嵌在 content 数组里的形态（DSH 等 agent 常用）。
+					// 早期只读 msg["tool_calls"]，这类块被静默丢弃，产出孤立的
+					// function_call_output，上游 schema 校验直接 400：
+					//   Validation failed: input/N/output: must be string / array / anyOf
+					// 现场：DSH + subq-savant-1.4-free，content=[tool-call, reasoning]。
+					//
+					// 先落地已累积的 parts，再追加 function_call，顺序不能反。
+					flushMsg(role, parts)
+					parts = nil
+					input = append(input, map[string]any{
+						"type":      "function_call",
+						"call_id":   firstNonEmpty(getStr(pm, "id"), getStr(pm, "call_id")),
+						"name":      firstNonEmpty(getStr(pm, "name"), getStr(pm, "toolName")),
+						"arguments": canonicalArguments(firstNonEmpty(
+							getStr(pm, "arguments"), getStr(pm, "input"))),
+					})
 				}
 			}
 		}

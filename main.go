@@ -841,8 +841,19 @@ func buildUpstream(entry Format, target Format, in map[string]any) (map[string]a
 		}
 	} else {
 		// Chat 的 tool 消息装不了图片：带图的 tool 结果抬成独立 user 消息。
+		// **必须早于 normalizeChatOutbound**：后者会把 content 数组压成字符串，
+		// 图片 part 一旦被压平就再也认不出来，抬升逻辑失效。
 		if err := hoistChatToolImages(upReq); err != nil {
 			return nil, nil, err
+		}
+		// Chat 出站前把 content 数组压成 OpenAI 规范：文本拼成字符串、
+		// reasoning 丢弃、tool-call 提到顶层 tool_calls。上游免费层里
+		// 部分模型严格按 chat 规范校验，数组形态直接 400：
+		//   messages[6].content[1].type: content type reasoning is not portable
+		//   messages[8].content[0].type: content type tool-call is not portable
+		// 见 chatnormalize.go。
+		if normalizeChatOutbound(upReq) && debugOn() {
+			log.Printf("normalized chat messages to OpenAI shape (content arrays flattened)")
 		}
 		if _, ok := upReq["max_completion_tokens"]; !ok {
 			if _, ok := upReq["max_tokens"]; !ok {
